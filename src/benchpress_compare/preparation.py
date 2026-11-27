@@ -302,12 +302,16 @@ def _builds(engine, snapshots):
         wall_seconds=job_wall_seconds,
         memory_gb=config.worker_memory_gb,
     )
+    rustup_home = str(Path(os.environ.get("RUSTUP_HOME", Path.home() / ".rustup")).resolve())
     common = _task(
         engine,
         "resolve-dependencies",
         {
             "snapshots": list(snapshots.values()),
             "destination": str(root / "preparation/dependencies"),
+            # The resolve task pre-installs the common Rust toolchain into the
+            # same RUSTUP_HOME the builds use.
+            "rustup_home": rustup_home,
             # Workers import the harness wheel, so the lock must carry its
             # declared runtime dependencies; qiskit-ibm-runtime supplies the
             # fake backend targets.
@@ -350,9 +354,7 @@ def _builds(engine, snapshots):
                     "destination": str(destination),
                     "dependency_lock": common,
                     "harness_wheel": str(wheel),
-                    "rustup_home": str(
-                        Path(os.environ.get("RUSTUP_HOME", Path.home() / ".rustup")).resolve()
-                    ),
+                    "rustup_home": rustup_home,
                 },
                 {"profile": build_profile},
             )

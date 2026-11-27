@@ -36,6 +36,8 @@ def main(argv=None):
         from .builds import build_release, resolve_common_dependencies
         from .store import Lease, LeaseBusy
 
+        if spec.get("rustup_home"):
+            os.environ["RUSTUP_HOME"] = spec["rustup_home"]
         if spec["task"] == "resolve-dependencies":
             receipt["result"] = resolve_common_dependencies(
                 spec["snapshots"],
@@ -44,8 +46,6 @@ def main(argv=None):
                 extra_requirements=spec["extra_requirements"],
             )
         elif spec["task"] == "build":
-            if spec.get("rustup_home"):
-                os.environ["RUSTUP_HOME"] = spec["rustup_home"]
             destination = Path(spec["destination"])
             lease = Lease(destination.with_suffix(".lease"), ttl=180)
             deadline = time.monotonic() + spec["runtime_profile"]["wall_seconds"]

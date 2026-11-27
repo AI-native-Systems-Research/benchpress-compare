@@ -228,6 +228,25 @@ def resolve_common_dependencies(
         raise PreparationError(
             f"Source Rust toolchains disagree: {toolchains}; choose a separately declared common build contract"
         )
+    if toolchains[0]:
+        # Both arms build concurrently on different hosts against one shared
+        # RUSTUP_HOME. Letting each build's rustc proxy auto-install a missing
+        # toolchain races the two rustup downloads (one rolls back with a
+        # failed rename), so install it here, once, before the builds fan out.
+        _run(
+            [
+                "rustup",
+                "toolchain",
+                "install",
+                toolchains[0],
+                "--profile",
+                "minimal",
+                "--no-self-update",
+            ],
+            cwd=destination,
+            environment=sanitized_environment(destination / "scratch"),
+            log=destination / "rustup.log",
+        )
     request = "\n".join(sorted(requirements)) + "\n"
     request_path = destination / "common.in"
     lock_path = destination / "common.requirements.txt"

@@ -228,6 +228,31 @@ def test_common_resolution_pins_both_installed_and_isolated_build_toolchains(tmp
         _dependency_constraints(lock)
 
 
+def test_common_resolution_installs_the_shared_rust_toolchain_once(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools>=77", "setuptools-rust>=1.13"]\n'
+        'build-backend = "setuptools.build_meta"\n'
+    )
+    (source / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.91"\n')
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(list(command))
+        if command[0] == "uv":
+            Path(command[command.index("--output-file") + 1]).write_text("setuptools==80.9.0\n")
+
+    monkeypatch.setattr("benchpress_compare.builds.release._run", run)
+    lock = resolve_common_dependencies([source, source], tmp_path / "dependencies")
+    assert lock["rust_toolchain"] == "1.91"
+    installs = [c for c in commands if c[0] == "rustup"]
+    assert installs == [
+        ["rustup", "toolchain", "install", "1.91", "--profile", "minimal", "--no-self-update"]
+    ]
+    assert commands.index(installs[0]) < next(i for i, c in enumerate(commands) if c[0] == "uv")
+
+
 def test_old_lock_cannot_silently_select_a_new_isolated_toolchain():
     with pytest.raises(IntegrityError, match="lacks pinned build constraints"):
         _dependency_constraints({"requirements_path": "old-lock.txt"})
