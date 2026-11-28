@@ -20,6 +20,8 @@ ORDERS = {
     "EBBE": ("evolve", "baseline", "baseline", "evolve"),
 }
 ORDER_NAMES = ("BEEB", "EBBE")
+# Slices every report breaks the ratio down by, as the comparison report does.
+SLICE_DIMENSIONS = ("level", "target_class", "band", "family")
 
 # Block outcomes. Only OK blocks enter the ratio.
 BLOCK_OK = "OK"

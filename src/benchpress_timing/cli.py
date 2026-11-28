@@ -14,7 +14,9 @@ from .common import TimingError, read_status
 
 DESCRIPTION = """Measure the transpile runtime ratio evolve / baseline with interleaved
 ABBA blocks on one host per job. Reuses the builds, fixtures and targets of a
-prepared benchpress-compare results root (--from-run), which is only read."""
+prepared benchpress-compare results root (--from-run), which is only read.
+The default profile times every circuit of the Full profile on all three
+targets at both levels."""
 
 
 def parser():
@@ -23,13 +25,19 @@ def parser():
     run = commands.add_parser("run", help="Freeze a timing plan and measure (or continue)")
     run.add_argument("--timing-root", required=True)
     run.add_argument("--from-run", help="Prepared benchpress-compare results root (read-only)")
-    run.add_argument("--profile", default="evolve-hh-l2", help="Timing profile")
+    run.add_argument(
+        "--profile",
+        default="full",
+        help="Timing profile: full (default), evolve-hh-l2, small-hh-l2, smoke, smoke-full",
+    )
     run.add_argument("--executor", choices=("local", "lsf"), default="local")
     run.add_argument("--lsf-config")
     run.add_argument("--workers", type=int, default=2, help="Local executor: concurrent jobs")
     run.add_argument("--aa", action="store_true", help="A/A: run the baseline build in both slots")
     run.add_argument("--seeds", type=int)
-    run.add_argument("--replicates", type=int, help="Blocks per seed for every circuit")
+    run.add_argument(
+        "--replicates", type=int, help="Blocks per seed for every case (even: half per order)"
+    )
     run.add_argument("--job-target-seconds", type=float)
     run.add_argument(
         "--job-wall-cap-seconds", type=float, help="Opt-in job time limit (default: none)"
@@ -60,12 +68,21 @@ def parser():
         command.add_argument("--timing-root", required=True)
         if name == "resume":
             command.add_argument("--wait", action="store_true")
+    compare = commands.add_parser(
+        "compare", help="Compare two finished timing runs slice by slice"
+    )
+    compare.add_argument("--timing-root", required=True, help="Run A")
+    compare.add_argument("--against", required=True, help="Run B, the reference")
+    compare.add_argument("--output", help="Directory for compare.md, compare.json and the chart "
+                         "(default: <timing-root>/reports/compare/<name of --against>)")
+    compare.add_argument("--label-a", help="Short name of run A (default: its evolve revision)")
+    compare.add_argument("--label-b", help="Short name of run B (default: its evolve revision)")
     reference = commands.add_parser(
-        "reference", help="Print reference seconds per circuit from a finished comparison run"
+        "reference",
+        help="Print reference seconds per circuit, for every target class and level, "
+        "from a finished comparison run",
     )
     reference.add_argument("--from-run", required=True)
-    reference.add_argument("--target-class", default="heavy-hex")
-    reference.add_argument("--level", type=int, default=2)
     return root
 
 
@@ -156,21 +173,42 @@ def main(argv=None) -> int:
     args = parser().parse_args(argv)
     try:
         if args.command == "reference":
-            from .source import committed_records, open_source, reference_times, select_cases
+            from .source import committed_records, open_source, reference_times
 
             source_root, plan = open_source(args.from_run)
-            profile = {"input_ids": sorted({c["input_id"] for c in plan["cases"]}),
-                       "target_class": args.target_class, "level": args.level}
-            cases, _ = select_cases(plan, profile, allow_missing=True)
+            cases = plan["cases"]
             records = committed_records(source_root, plan, {c["case_id"] for c in cases})
             times = reference_times(cases, records, {}, 0)
+            table = {}
+            for case in cases:
+                entry = times[case["case_id"]]
+                if entry["baseline_source"] == "source-run":
+                    table.setdefault(f"{case['target_class']}/{case['level']}", {})[
+                        case["input_id"]
+                    ] = round(max(entry["baseline"], entry["evolve"]), 3)
+            _print(table)
+            return 0
+        if args.command == "compare":
+            from .compare import compare_runs, load_run, write_comparison
+
+            run_a, run_b = load_run(args.timing_root), load_run(args.against)
+            output = (
+                Path(args.output).expanduser().resolve()
+                if args.output
+                else run_a["root"] / "reports" / "compare" / run_b["root"].name
+            )
+            comparison = compare_runs(
+                run_a, run_b, label_a=args.label_a, label_b=args.label_b
+            )
+            paths = write_comparison(output, comparison)
+            headline = comparison["headline"]["cpu"]
             _print(
                 {
-                    case["input_id"]: round(
-                        max(times[case["case_id"]]["baseline"], times[case["case_id"]]["evolve"]), 3
-                    )
-                    for case in cases
-                    if times[case["case_id"]]["baseline_source"] == "source-run"
+                    "a_over_b": headline["a_over_b"],
+                    "ci95": headline["a_over_b_ci95"],
+                    "a": headline["a"],
+                    "b": headline["b"],
+                    **{key: str(value) for key, value in paths.items()},
                 }
             )
             return 0
@@ -178,7 +216,17 @@ def main(argv=None) -> int:
         if args.command == "run":
             plan = _freeze(args, root)
             if args.plan_only:
-                _print({"status": "FROZEN", "timing_root": str(root), **plan["expected_counts"]})
+                _print(
+                    {
+                        "status": "FROZEN",
+                        "timing_root": str(root),
+                        **plan["expected_counts"],
+                        "balance": {
+                            key: plan.get("balance", {}).get(key)
+                            for key in ("orders", "units_with_both_orders", "blocks_per_case")
+                        },
+                    }
+                )
                 return 0
             return _launch(root, wait=args.wait)
         if args.command == "resume":

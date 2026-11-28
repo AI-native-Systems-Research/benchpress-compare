@@ -97,3 +97,107 @@ def test_repeats_with_different_outputs_are_rejected():
     row["compiles"][0]["output_hash"] = "other"
     summary = summarize(_plan(["a"]), [row])
     assert summary["blocks"][0]["status"] == "WORK_MISMATCH"
+
+
+def test_a_different_output_with_the_same_n2_and_d2_is_kept_and_flagged():
+    rows = [_block("a", 1, "BEEB", 2, 0.1, 1.2), _block("a", 2, "EBBE", 2, 0.1, 1.2)]
+    rows[0]["compiles"][0]["output_hash"] = "another layout"  # same N2 and D2
+    summary = summarize(_plan(["a"]), rows)
+    assert [block["status"] for block in summary["blocks"]] == ["OK", "OK"]
+    assert summary["blocks"][0]["varying_output"] == ["baseline"]
+    assert summary["blocks"][1]["varying_output"] == []
+    assert summary["state"] == "ok" and summary["flags"]["varying_output_blocks"] == 1
+    assert summary["varying_output"] == [
+        {"input_id": "in-a", "target_class": None, "level": None, "blocks": 1, "blocks_valid": 2}
+    ]
+
+
+def _full_plan(inputs, *, supplemental=()):
+    """Cases on two targets and two levels, with exact case weights of 1/8 per family."""
+    cases, blocks = [], []
+    for name, family in inputs:
+        for target in ("square", "heavy-hex"):
+            for level in (2, 3):
+                case_id = f"{name}-{target}-{level}"
+                weight = 0 if name in supplemental else 1
+                cases.append({"case_id": case_id, "input_id": name, "family": family,
+                              "band": "S", "recipe": "r", "target_class": target, "level": level,
+                              "measured": True, "supplemental": name in supplemental,
+                              "weight": {"numerator": weight, "denominator": 32}})
+                blocks += [{"block_id": f"{case_id}-{n}", "case_id": case_id, "seed": 1,
+                            "order": order} for n, order in enumerate(("BEEB", "EBBE"))]
+    return {"cases": cases, "blocks": blocks, "weights": {}, "committed_metrics": {},
+            "allow_missing": False, "missing_inputs": []}
+
+
+def _full_rows(plan, ratio_of):
+    rows = []
+    for case in plan["cases"]:
+        for replicate, order in enumerate(("BEEB", "EBBE")):
+            row = _block(case["case_id"], 1, order, 2, 0.2, ratio_of(case), replicate=replicate)
+            rows.append({**row, "input_id": case["input_id"]})
+    return rows
+
+
+def test_slices_use_case_weights_and_duplicates_do_not_count():
+    plan = _full_plan([("a", "F1"), ("b", "F2"), ("dup", "F2")], supplemental={"dup"})
+    ratios = {("square", 2): 1.2, ("square", 3): 1.5, ("heavy-hex", 2): 1.2, ("heavy-hex", 3): 1.5}
+
+    def ratio_of(case):
+        if case["input_id"] == "dup":
+            return 9.0  # zero weight: must not move any result
+        return ratios[case["target_class"], case["level"]] * (2 if case["family"] == "F2" else 1)
+
+    summary = summarize(plan, _full_rows(plan, ratio_of))
+    assert summary["state"] == "ok"
+    levels = {row["value"]: row for row in summary["slices"]["level"]}
+    assert math.isclose(levels[2]["ratio_cpu"], 1.2 * math.sqrt(2), rel_tol=1e-9)
+    assert math.isclose(levels[3]["ratio_cpu"], 1.5 * math.sqrt(2), rel_tol=1e-9)
+    assert levels[2]["cases"] == 4 and levels[2]["circuits"] == 2
+    assert math.isclose(levels[2]["weight"], 4 / 32)
+    families = {row["value"]: row["ratio_cpu"] for row in summary["slices"]["family"]}
+    assert math.isclose(families["F2"] / families["F1"], 2, rel_tol=1e-9)
+    targets = {row["value"]: row["ratio_cpu"] for row in summary["slices"]["target_class"]}
+    assert math.isclose(targets["square"], targets["heavy-hex"], rel_tol=1e-9)
+    assert math.isclose(summary["headline"]["cpu"], math.sqrt(1.2 * 1.5) * math.sqrt(2),
+                        rel_tol=1e-9)
+    # Circuits average their cases; the duplicate is timed and reported, with zero weight.
+    circuits = {row["input_id"]: row for row in summary["circuits"]}
+    assert math.isclose(circuits["a"]["ratio_cpu"], math.sqrt(1.2 * 1.5), rel_tol=1e-9)
+    assert circuits["dup"]["weight"] == 0 and math.isclose(circuits["dup"]["ratio_cpu"], 9.0)
+    assert summary["counts"]["circuits"] == 2 and summary["counts"]["circuits_timed"] == 3
+    assert summary["counts"]["cases"] == 8 and summary["counts"]["cases_measured"] == 8
+
+
+def test_balance_reports_orders_and_a_real_order_effect():
+    plan = _full_plan([("a", "F1"), ("b", "F2")])
+    rows = _full_rows(plan, lambda case: 1.5)
+    balance = summarize(plan, rows)["balance"]
+    assert balance["orders_planned"] == balance["orders_valid"] == {"BEEB": 8, "EBBE": 8}
+    assert balance["cases_with_even_orders"] == balance["cases"] == 8
+    assert balance["units_with_both_orders"] == balance["units_planned"] == 8
+    assert math.isclose(balance["order_effect"]["ratio"], 1.0, abs_tol=1e-9)
+    assert math.isclose(sum(balance["weights"]["target_class"].values()), 8 / 32)
+    assert len(set(balance["weights"]["level"].values())) == 1
+    # Evolve 10% slower whenever it runs first: the within-case comparison shows it.
+    biased = [
+        _block(case["case_id"], 1, order, 2, 0.2, 1.5 * (1.1 if order == "EBBE" else 1.0),
+               replicate=n) | {"input_id": case["input_id"]}
+        for case in plan["cases"] for n, order in enumerate(("BEEB", "EBBE"))
+    ]
+    effect = summarize(plan, biased)["balance"]["order_effect"]
+    assert math.isclose(effect["ratio"], 1 / 1.1, rel_tol=1e-6) and effect["cases"] == 8
+    # A lost block leaves one case uneven, and the report says so.
+    lost = summarize(plan, rows[1:])["balance"]
+    assert lost["cases_with_even_orders"] == 7 and lost["units_with_both_orders"] == 7
+
+
+def test_a_failed_case_makes_the_headline_unavailable_but_a_duplicate_does_not():
+    plan = _full_plan([("a", "F1"), ("dup", "F1")], supplemental={"dup"})
+    rows = _full_rows(plan, lambda case: 1.3)
+    without_duplicate = [row for row in rows if row["input_id"] != "dup"]
+    assert summarize(plan, without_duplicate)["state"] == "ok"
+    without_case = [row for row in rows if row["case_id"] != "a-square-3"]
+    summary = summarize(plan, without_case)
+    assert summary["state"] == "unavailable" and "a on square L3" in summary["explanation"]
+    assert summary["counts"]["circuits_measured"] == 0 and summary["counts"]["cases_measured"] == 3

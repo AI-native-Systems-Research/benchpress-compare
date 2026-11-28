@@ -16,6 +16,7 @@ attempts instead of resubmitting them.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 import math
@@ -39,7 +40,8 @@ from .schedule import verify_timing_plan
 TIMING_DEFAULTS = {
     "max_jobs": 150,
     "host_select": None,
-    "controller_wall_seconds": 7200,
+    # None: the controller runs as long as its jobs do (the site's job maximum).
+    "controller_wall_seconds": None,
 }
 TERMINAL_JOB = {"DONE", "EXIT", "RESOURCE_LIMIT", "INFRA_FAILED", "CANCELLED"}
 LIMIT_REASONS = {"wall_limit", "memory_limit", "run_limit", "TERM_RUNLIMIT", "TERM_MEMLIMIT"}
@@ -174,7 +176,9 @@ def _attempt_spec(plan, job, block_ids, attempt_number, attempt_dir):
         "builds": plan["builds"],
         "runtime_profile": plan["runtime_profile"],
         "server_script": plan["server_script"],
-        "worker_memory_gb": plan["profile"]["parameters"]["worker_memory_gb"],
+        "worker_memory_gb": job.get(
+            "worker_memory_gb", plan["profile"]["parameters"]["worker_memory_gb"]
+        ),
         "cases": [case for case in plan["cases"] if case["case_id"] in case_ids],
         "blocks": rows,
         "attempt_dir": str(attempt_dir),
@@ -204,6 +208,8 @@ class Collector:
             self.executor, self.timing, self.site = executor, dict(TIMING_DEFAULTS), None
         self.prefix = "bpt-" + canonical_hash(str(root))[:8]
         self.retries = int(request.get("infrastructure_retries", 1))
+        self.submit_workers = self.site.submit_workers if self.site else 1
+        self._finished = {}  # job index -> finished blocks, as of its last classification
 
     def _submit(self, job, block_ids, attempt_number):
         attempt_dir = self.root / "jobs" / f"{job['job_index']:04d}" / f"attempt-{attempt_number}"
@@ -223,7 +229,16 @@ class Collector:
         )
 
     def classify(self, job):
-        return job_progress(self.root, self.plan, job, self.retries)
+        progress = job_progress(self.root, self.plan, job, self.retries)
+        self._finished[job["job_index"]] = len(progress["finished"])
+        return progress
+
+    def _submit_batch(self, batch):
+        """Submit several jobs at once; ``bsub`` is the slow step, not the bookkeeping."""
+        if len(batch) == 1 or self.submit_workers <= 1:
+            return [self._submit(*item) for item in batch]
+        with ThreadPoolExecutor(max_workers=min(len(batch), self.submit_workers)) as pool:
+            return list(pool.map(lambda item: self._submit(*item), batch))
 
     def run(self) -> str:
         active = {}  # token -> (job, record)
@@ -235,25 +250,35 @@ class Collector:
                 active[record["token"]] = (job, record)
             elif progress["action"] == "submit":
                 pending.append((job, progress["remaining"], progress["next_attempt"]))
-        self._status("RUNNING", active=len(active), pending=len(pending), force=True)
+        self._status("RUNNING", active, pending=len(pending), force=True)
         poll_seconds = self.site.poll_seconds if self.site else 0.5
         while active or pending:
             if (self.root / "state/cancel-request.json").exists():
                 return self._cancel(active)
             while pending and len(active) < self.timing["max_jobs"]:
-                job, remaining, attempt = pending.pop(0)
-                record = self._submit(job, remaining, attempt)
-                if record["status"] in {"SUBMISSION_UNKNOWN", "NEEDS_RECONCILIATION"}:
+                # The plan lists the longest jobs first, so they start first.
+                batch = pending[: self.timing["max_jobs"] - len(active)]
+                del pending[: len(batch)]
+                uncertain = None
+                for (job, _remaining, _attempt), record in zip(batch, self._submit_batch(batch)):
+                    if record["status"] in {"SUBMISSION_UNKNOWN", "NEEDS_RECONCILIATION"}:
+                        uncertain = uncertain or job
+                    elif record["status"] in TERMINAL_JOB:  # e.g. local spawn failure
+                        progress = self.classify(job)
+                        if progress["action"] == "submit":
+                            pending.insert(
+                                0, (job, progress["remaining"], progress["next_attempt"])
+                            )
+                    else:
+                        active[record["token"]] = (job, record)
+                if uncertain is not None:
                     self._status(
-                        "NEEDS_RECONCILIATION", reason=f"job {job['job_index']} submission", force=True
+                        "NEEDS_RECONCILIATION",
+                        active,
+                        reason=f"job {uncertain['job_index']} submission",
+                        force=True,
                     )
                     raise ReconciliationError("Timing job submission is uncertain")
-                if record["status"] in TERMINAL_JOB:  # e.g. local spawn failure
-                    progress = self.classify(job)
-                    if progress["action"] == "submit":
-                        pending.append((job, progress["remaining"], progress["next_attempt"]))
-                    continue
-                active[record["token"]] = (job, record)
             if not active:
                 continue
             time.sleep(poll_seconds)
@@ -263,33 +288,38 @@ class Collector:
                 atomic_write_json(Path(record["attempt_dir"]) / "job.json", record)
                 if record["status"] == "NEEDS_RECONCILIATION":
                     self._status(
-                        "NEEDS_RECONCILIATION", reason=f"job {job['job_index']} state", force=True
+                        "NEEDS_RECONCILIATION",
+                        active,
+                        reason=f"job {job['job_index']} state",
+                        force=True,
                     )
                     raise ReconciliationError("Timing job state is uncertain")
                 if record["status"] in TERMINAL_JOB:
                     del active[token]
                     progress = self.classify(job)
                     if progress["action"] == "submit":
-                        pending.append((job, progress["remaining"], progress["next_attempt"]))
+                        # A retry goes first: it has already lost one job's worth of time.
+                        pending.insert(0, (job, progress["remaining"], progress["next_attempt"]))
                 else:
                     active[token] = (job, record)
-            self._status("RUNNING", active=len(active), pending=len(pending))
+            self._status("RUNNING", active, pending=len(pending))
         return self.finish()
 
-    def _status(self, state, *, force=False, **details):
+    def _status(self, state, active=(), *, force=False, **details):
+        """Write the status file. Only live jobs are read again; the rest are cached."""
         now = time.monotonic()
         if not force and now - getattr(self, "_status_at", 0) < 10:
             return
         self._status_at = now
-        finished = sum(
-            len(self.classify(job)["finished"]) for job in self.plan["jobs"]
-        )
+        for job, _record in list(dict(active).values()):
+            self.classify(job)
         write_status(
             self.root,
             state,
-            blocks_finished=finished,
+            blocks_finished=sum(self._finished.values()),
             blocks_planned=len(self.plan["blocks"]),
             jobs_planned=len(self.plan["jobs"]),
+            active=len(active),
             **details,
         )
 
@@ -370,7 +400,7 @@ def submit_controller(root) -> dict:
     directory = root / "jobs/controllers" / token
     profile = runtime_profile(
         native_threads=site.controller_cpus,
-        wall_seconds=timing["controller_wall_seconds"],
+        wall_seconds=timing["controller_wall_seconds"] or site.job_wall_seconds,
         memory_gb=site.controller_memory_gb,
     )
     command = [

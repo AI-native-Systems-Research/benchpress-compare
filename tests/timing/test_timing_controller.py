@@ -103,3 +103,31 @@ def test_collector_dispatches_every_job_once(tmp_path, monkeypatch):
     # A restarted controller finds both jobs done and submits nothing.
     again = Collector(tmp_path, plan, {"executor": "local"}, executor=FakeExecutor())
     assert again.run() == "COMPLETE" and not again.executor.submitted
+
+
+def test_jobs_are_submitted_in_parallel_and_progress_is_cached(tmp_path, monkeypatch):
+    block_ids = [f"b{n}" for n in range(12)]
+    plan = _plan(block_ids)
+    plan["jobs"] = [{"job_index": n, "block_ids": [b], "wall_seconds": 60, "memory_gb": 13,
+                     "worker_memory_gb": 6} for n, b in enumerate(block_ids)]
+    plan.update(timing_plan_hash="h", builds={}, runtime_profile={}, server_script="s",
+                profile={"parameters": {"worker_memory_gb": 1}}, cases=[])
+    executor = FakeExecutor()
+    collector = Collector(tmp_path, plan, {"executor": "local"}, executor=executor)
+    collector.site = None
+    collector.submit_workers = 4
+    collector.timing["max_jobs"] = 5
+    reads = []
+    original = Collector.classify
+    monkeypatch.setattr(Collector, "classify",
+                        lambda self, job: reads.append(job["job_index"]) or original(self, job))
+    monkeypatch.setattr(Collector, "finish", lambda self: "COMPLETE")
+    assert collector.run() == "COMPLETE"
+    assert sorted(executor.submitted) == sorted(set(executor.submitted))
+    assert len(executor.submitted) == 12
+    # The larger per-job worker budget reaches the job spec.
+    spec = json.loads((tmp_path / "jobs/0003/attempt-1/spec.json").read_text())
+    assert spec["worker_memory_gb"] == 6
+    # Each job is read at the start and when it ends, not on every status update.
+    assert max(reads.count(index) for index in range(12)) <= 3
+    assert sum(collector._finished.values()) == 12

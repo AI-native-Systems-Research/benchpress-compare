@@ -140,5 +140,8 @@ Before trusting a score, check the exclusions and failures listed next to it.
 A separate timing mode measures how long evolve takes to transpile compared
 with baseline (`evolve / baseline`, below 1 is faster). It reuses the builds of
 a prepared run and runs both arms in the same LSF job, alternating
-baseline, evolve, evolve, baseline. Jobs run until they finish; the default 44
-circuits usually take 15–25 minutes. See [Measure the transpile runtime ratio](docs/timing.md).
+baseline, evolve, evolve, baseline. By default it times every Full-profile
+circuit on all three targets at both levels, in about a thousand small jobs,
+and reports the ratio overall and by level, target, width band and family.
+A run takes about 1–1.5 hours; two runs can be compared slice by slice.
+See [Measure the transpile runtime ratio](docs/timing.md).

@@ -5,15 +5,18 @@ Nothing here writes to, or takes a lease on, the source results root.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from pathlib import Path
 import statistics
 
-from benchpress_compare.identity import file_hash
+from benchpress_compare.identity import file_hash, read_json
 from benchpress_compare.orchestrator import verify_plan
 from benchpress_compare.profiles import load_profile
 from benchpress_compare.store import verify_bundle
 
 from .common import ARMS, TimingError
+
+REFERENCE_SOURCES = ("source-run", "profile-table")
 
 
 def open_source(root) -> tuple[Path, dict]:
@@ -40,33 +43,86 @@ def build_record(build: dict) -> dict:
     }
 
 
-def profile_inputs(profile: dict) -> list[str]:
+def source_revision(build: dict) -> dict | None:
+    """The git revision the build's source snapshot was taken from, when recorded."""
+    path = Path(build.get("snapshot_path") or "") / "snapshot.json"
+    if not build.get("snapshot_path") or not path.is_file():
+        return None
+    try:
+        snapshot = read_json(path)
+    except (OSError, ValueError):
+        return None
+    return {
+        "git_revision": snapshot.get("git_revision"),
+        "git_dirty": snapshot.get("git_dirty"),
+        "source_location": snapshot.get("source_location"),
+        "tree_hash": snapshot.get("tree_hash"),
+    }
+
+
+def profile_inputs(profile: dict, plan: dict) -> list[str]:
+    """Input ids of the timing profile, in profile (or source-plan) order."""
     if profile.get("input_ids"):
         return list(profile["input_ids"])
-    return list(load_profile(profile["inputs_from_profile"])["input_ids"])
+    wanted = load_profile(profile["inputs_from_profile"])["input_ids"]
+    if wanted is None:  # the full profile: every input of the source plan
+        return list(dict.fromkeys(case["input_id"] for case in plan["cases"]))
+    return list(wanted)
 
 
 def select_cases(plan: dict, profile: dict, *, allow_missing: bool):
-    """Return the plan's cases for the profile's inputs, target class and level."""
-    wanted = profile_inputs(profile)
-    by_input = {}
+    """The plan's cases for the profile's inputs on each of its targets and levels.
+
+    An input is measured only when the source plan has every configuration
+    (target class x level) of the profile for it: a partly covered input could
+    not carry the same weight on every target and level.
+    """
+    wanted = profile_inputs(profile, plan)
+    configurations = [(target, level) for target in profile["targets"] for level in profile["levels"]]
+    index = {}
     for case in plan["cases"]:
-        if case["target_class"] != profile["target_class"] or case["level"] != profile["level"]:
+        key = (case["input_id"], case["target_class"], case["level"])
+        if key[1:] not in configurations:
             continue
-        if case["input_id"] in by_input:
-            raise TimingError(f"Source plan has two cases for {case['input_id']}")
-        by_input[case["input_id"]] = case
-    missing = [input_id for input_id in wanted if input_id not in by_input]
+        if key in index:
+            raise TimingError(f"Source plan has two cases for {key[0]} on {key[1]} L{key[2]}")
+        index[key] = case
+    cases, missing = [], []
+    for input_id in wanted:
+        rows = [index.get((input_id, target, level)) for target, level in configurations]
+        if all(row is not None for row in rows):
+            cases.extend(rows)
+        else:
+            missing.append(input_id)
     if missing and not allow_missing:
+        names = ", ".join(f"{target} L{level}" for target, level in configurations)
         raise TimingError(
-            f"Source run lacks {profile['target_class']} L{profile['level']} cases for "
-            f"{len(missing)} profile circuits (first: {missing[0]}); "
-            "use --allow-missing for an explicitly reduced design"
+            f"Source run lacks cases ({names}) for {len(missing)} profile circuits "
+            f"(first: {missing[0]}); use --allow-missing for an explicitly reduced design"
         )
-    cases = [by_input[input_id] for input_id in wanted if input_id in by_input]
     if not cases:
         raise TimingError("No source cases match the timing profile")
     return cases, missing
+
+
+def structural_duplicates(cases) -> dict[str, str]:
+    """``variant input -> scored representative`` for declared structural variants.
+
+    Variants of one structure share a single weight, as in the comparison's
+    admission: the first of ``[canonical, *sorted(variants)]`` that is selected
+    is scored. The others are still timed, with zero weight.
+    """
+    present = {case["input_id"] for case in cases}
+    groups = defaultdict(set)
+    for case in cases:
+        if case.get("structural_canonical"):
+            groups[case["structural_canonical"]].add(case["input_id"])
+    duplicates = {}
+    for canonical, variants in groups.items():
+        priority = ([canonical] if canonical in present else []) + sorted(variants)
+        for input_id in priority[1:]:
+            duplicates[input_id] = priority[0]
+    return duplicates
 
 
 def committed_records(root: Path, plan: dict, case_ids: set[str]) -> dict:
@@ -91,29 +147,40 @@ def pass_seconds(record: dict) -> float | None:
     return sum(float(item.get("seconds") or 0) for item in passes)
 
 
-def reference_times(cases, records, table: dict, default_seconds: float) -> dict:
-    """Seconds per compile per arm, from the source run, the profile table, or a default."""
+def reference_times(
+    cases, records, tables: dict, default_seconds: float, prefer: str = "source-run"
+) -> dict:
+    """Seconds per compile per arm for every case.
+
+    ``tables`` maps ``"<target class>/<level>"`` to the profile's checked-in
+    seconds per input. With ``prefer="source-run"`` the source run's own
+    committed observations come first; with ``"profile-table"`` the table
+    does, so the schedule is the same for every candidate measured with the
+    profile. A conservative default covers what neither source knows.
+    """
+    if prefer not in REFERENCE_SOURCES:
+        raise TimingError(f"reference_source must be one of {REFERENCE_SOURCES}")
+    seconds = defaultdict(list)
+    for (case_id, _seed, arm), record in records.items():
+        if record.get("status") == "SUCCEEDED" and (value := pass_seconds(record)) is not None:
+            seconds[case_id, arm].append(value)
     result = {}
     for case in cases:
+        table = tables.get(f"{case['target_class']}/{case['level']}", {})
         entry = {}
         for arm in ARMS:
-            values = [
-                seconds
-                for (case_id, _seed, record_arm), record in records.items()
-                if case_id == case["case_id"]
-                and record_arm == arm
-                and record.get("status") == "SUCCEEDED"
-                and (seconds := pass_seconds(record)) is not None
-            ]
-            if values:
-                entry[arm] = statistics.median(values)
-                entry[arm + "_source"] = "source-run"
-            elif case["input_id"] in table:
-                entry[arm] = float(table[case["input_id"]])
-                entry[arm + "_source"] = "profile-table"
+            values = seconds.get((case["case_id"], arm))
+            options = {
+                "source-run": statistics.median(values) if values else None,
+                "profile-table": table.get(case["input_id"]),
+            }
+            order = (prefer, *(name for name in REFERENCE_SOURCES if name != prefer))
+            for name in order:
+                if options[name] is not None:
+                    entry[arm], entry[arm + "_source"] = float(options[name]), name
+                    break
             else:
-                entry[arm] = float(default_seconds)
-                entry[arm + "_source"] = "default"
+                entry[arm], entry[arm + "_source"] = float(default_seconds), "default"
         result[case["case_id"]] = entry
     return result
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 import math
 from pathlib import Path
 
@@ -11,12 +12,19 @@ from benchpress_compare.identity import (
     file_hash,
     read_json,
 )
-from benchpress_compare.weights import allocate_weights
+from benchpress_compare.weights import (
+    WeightError,
+    assign_case_weights,
+    audit_case_weights,
+    fraction_record,
+    read_fraction,
+)
 
 from .common import (
     ARMS,
     ORDER_NAMES,
     SERVER_SCRIPT,
+    SLICE_DIMENSIONS,
     TimingError,
     code_hash,
     load_timing_profiles,
@@ -28,6 +36,8 @@ from .source import (
     open_source,
     reference_times,
     select_cases,
+    source_revision,
+    structural_duplicates,
 )
 
 PLAN_NAME = "timing-plan.json"
@@ -60,17 +70,28 @@ def resolve_parameters(profile_name: str, overrides: dict | None = None) -> dict
         if not isinstance(value, (int, float)) or value <= 0:
             raise TimingError(f"{key} must be positive")
         params["timeout_factor" if key == "compile_timeout_factor" else key] = value
+    for key in ("replicates", "replicates_fast", "replicates_slow"):
+        if params.get(key) and int(params[key]) % 2:
+            raise TimingError(
+                f"{key} must be even: every unit runs B E E B and E B B E equally often"
+            )
+    targets, levels = list(profile["targets"]), list(profile["levels"])
+    tables = profiles.get("reference_seconds", {})
     return {
         "name": profile_name,
         "description": profile.get("description", ""),
         "inputs_from_profile": profile.get("inputs_from_profile"),
         "input_ids": profile.get("input_ids"),
-        "target_class": profile["target_class"],
-        "level": profile["level"],
+        "targets": targets,
+        "levels": levels,
+        # Worker memory budget for the few circuits that need more than the default.
+        "memory_gb": dict(profile.get("memory_gb", {})),
         "parameters": params,
-        "reference_seconds": profiles.get("reference_seconds", {}).get(
-            f"{profile['target_class']}/{profile['level']}", {}
-        ),
+        "reference_seconds": {
+            f"{target}/{level}": tables.get(f"{target}/{level}", {})
+            for target in targets
+            for level in levels
+        },
     }
 
 
@@ -110,7 +131,7 @@ def block_shape(t_baseline: float, t_evolve: float, params: dict) -> dict:
     }
 
 
-def build_blocks(cases, references, params) -> tuple[list[dict], list[dict]]:
+def build_blocks(cases, references, params, memory=None) -> tuple[list[dict], list[dict]]:
     blocks, excluded = [], []
     for case in cases:
         ref = references[case["case_id"]]
@@ -121,6 +142,8 @@ def build_blocks(cases, references, params) -> tuple[list[dict], list[dict]]:
                 {
                     "input_id": case["input_id"],
                     "case_id": case["case_id"],
+                    "target_class": case.get("target_class"),
+                    "level": case["level"],
                     "estimated_block_seconds": shape["estimated_seconds"],
                     "reason": "exceeds_max_block_seconds",
                 }
@@ -144,24 +167,69 @@ def build_blocks(cases, references, params) -> tuple[list[dict], list[dict]]:
                         "replicate": replicate,
                         "order": order,
                         "level": case["level"],
+                        "target_class": case.get("target_class"),
+                        "memory_gb": max(
+                            params["worker_memory_gb"], (memory or {}).get(case["input_id"], 0)
+                        ),
                         **shape,
                     }
                 )
     return blocks, excluded
 
 
+def balance_audit(cases, blocks) -> dict:
+    """Check and describe the order balance of a frozen schedule.
+
+    Every unit (case x seed) must run B E E B and E B B E equally often, in
+    different jobs. Position effects then cancel inside every case, and so
+    inside every slice and in the headline, whatever the weights.
+    """
+    by_unit, by_case = defaultdict(Counter), defaultdict(Counter)
+    for block in blocks:
+        by_unit[block["case_id"], block["seed"]][block["order"]] += 1
+        by_case[block["case_id"]][block["order"]] += 1
+    uneven = [unit for unit, counts in by_unit.items() if len(set(counts.values())) != 1
+              or set(counts) != set(ORDER_NAMES)]
+    if uneven:
+        raise TimingError(
+            f"Unbalanced schedule: {len(uneven)} unit(s) do not run both orders equally often"
+        )
+    lookup = {case["case_id"]: case for case in cases}
+    slices = {}
+    for dimension in SLICE_DIMENSIONS:
+        counts = defaultdict(Counter)
+        for case_id, orders in by_case.items():
+            if dimension in lookup[case_id]:
+                counts[str(lookup[case_id][dimension])].update(orders)
+        slices[dimension] = {name: dict(sorted(counts[name].items())) for name in sorted(counts)}
+    sizes = Counter(sum(counts.values()) for counts in by_case.values())
+    return {
+        "orders": {name: sum(counts[name] for counts in by_case.values()) for name in ORDER_NAMES},
+        "units": len(by_unit),
+        "units_with_both_orders": len(by_unit) - len(uneven),
+        "blocks_per_case": {str(size): count for size, count in sorted(sizes.items())},
+        "slices": slices,
+    }
+
+
 def pack_jobs(blocks: list[dict], params: dict) -> list[dict]:
-    """First-fit-decreasing packing; one unit never appears twice in a job."""
+    """First-fit-decreasing packing; one unit never appears twice in a job.
+
+    Blocks with different worker memory budgets never share a job, so only
+    the few jobs that hold a large circuit reserve a large amount of memory.
+    """
     target = params["job_target_seconds"]
     ordered = sorted(blocks, key=lambda b: (-b["estimated_seconds"], b["block_id"]))
     bins: list[dict] = []
     for block in ordered:
         unit = (block["case_id"], block["seed"])
+        memory = block.get("memory_gb", params["worker_memory_gb"])
         placed = False
         if block["estimated_seconds"] <= target:
             for job in bins:
                 if (
                     not job["alone"]
+                    and job["memory"] == memory
                     and job["load"] + block["estimated_seconds"] <= target
                     and unit not in job["units"]
                 ):
@@ -176,11 +244,11 @@ def pack_jobs(blocks: list[dict], params: dict) -> list[dict]:
                     "blocks": [block],
                     "load": block["estimated_seconds"],
                     "units": {unit},
+                    "memory": memory,
                     "alone": block["estimated_seconds"] > target,
                 }
             )
     jobs = []
-    memory_gb = 2 * params["worker_memory_gb"] + params["supervisor_memory_gb"]
     for index, job in enumerate(bins):
         # A deterministic but circuit-mixing order inside the job.
         rows = sorted(job["blocks"], key=lambda b: canonical_hash([index, b["block_id"]]))
@@ -196,7 +264,9 @@ def pack_jobs(blocks: list[dict], params: dict) -> list[dict]:
                 )
                 if params.get("job_wall_cap_seconds")
                 else None,
-                "memory_gb": memory_gb,
+                # Per arm server, and for the whole job (two servers and the supervisor).
+                "worker_memory_gb": job["memory"],
+                "memory_gb": 2 * job["memory"] + params["supervisor_memory_gb"],
             }
         )
     return jobs
@@ -214,34 +284,44 @@ def build_plan(
     profile = resolve_parameters(profile_name, overrides)
     params = profile["parameters"]
     cases, missing = select_cases(source_plan, profile, allow_missing=allow_missing)
+    # Weights: the comparison's own allocation over the selected inputs, so each
+    # family, target class and level carries the same mass as in the N2/D2 score.
+    duplicates = structural_duplicates(cases)
+    dimensions = {"targets": tuple(profile["targets"]), "levels": tuple(profile["levels"])}
+    try:
+        cases = assign_case_weights(
+            [dict(case, supplemental=case["input_id"] in duplicates) for case in cases],
+            require_all_families=False,
+            **dimensions,
+        )
+        weights_audit = audit_case_weights(cases, require_all_families=False, **dimensions)
+    except WeightError as exc:
+        raise TimingError(f"The selected cases cannot carry balanced weights: {exc}") from exc
     records = committed_records(source_root, source_plan, {case["case_id"] for case in cases})
     references = reference_times(
-        cases, records, profile["reference_seconds"], params["default_reference_seconds"]
+        cases,
+        records,
+        profile["reference_seconds"],
+        params["default_reference_seconds"],
+        prefer=params.get("reference_source", "source-run"),
     )
-    blocks, excluded = build_blocks(cases, references, params)
+    blocks, excluded = build_blocks(cases, references, params, profile["memory_gb"])
     if not blocks:
         raise TimingError("Every unit exceeds --max-block-seconds; nothing to measure")
+    balance = balance_audit(cases, blocks)
     jobs = pack_jobs(blocks, params)
     builds = {arm: build_record(source_plan["builds"][arm]) for arm in ARMS}
+    revisions = {arm: source_revision(source_plan["builds"][arm]) for arm in ARMS}
     if aa:
         builds["evolve"] = dict(builds["baseline"])
-    measured_inputs = {block["input_id"] for block in blocks}
-    weight_inputs = [
-        {
-            "input_id": case["input_id"],
-            "family": case["family"],
-            "band": case["band"],
-            "recipe": case["recipe"],
-        }
-        for case in cases
-    ]
-    families = {case["family"] for case in cases}
-    allocation = allocate_weights(
-        weight_inputs,
-        require_all_families=False,
-        targets=(profile["target_class"],),
-        levels=(profile["level"],),
-    )
+        revisions["evolve"] = revisions["baseline"]
+    measured_cases = {block["case_id"] for block in blocks}
+    weighted = [case for case in cases if not case["supplemental"]]
+    configurations = len(profile["targets"]) * len(profile["levels"])
+    input_weights = {
+        case["input_id"]: fraction_record(read_fraction(case["weight"]) * configurations)
+        for case in weighted
+    }
     metrics = committed_metrics(records)
     if aa:
         # Both servers run the baseline build, so both compare with baseline.
@@ -253,7 +333,7 @@ def build_plan(
         }
     runtime_profile = cases[0]["runtime_profile"]
     plan = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "benchpress-timing-plan",
         "mode": "aa" if aa else "comparison",
         "source": {
@@ -261,6 +341,7 @@ def build_plan(
             "plan_hash": source_plan["plan_hash"],
             "profile": source_plan.get("profile"),
             "design": source_plan.get("design"),
+            "revisions": revisions,
         },
         "profile": profile,
         "builds": builds,
@@ -285,16 +366,22 @@ def build_plan(
                     "target_path",
                     "target_hash",
                     "active_width",
+                    "weight",
+                    "supplemental",
                 )
                 if key in case
             }
-            | {"reference": references[case["case_id"]], "measured": case["input_id"] in measured_inputs}
+            | {
+                "duplicate_of": duplicates.get(case["input_id"]),
+                "reference": references[case["case_id"]],
+                "measured": case["case_id"] in measured_cases,
+            }
             for case in cases
         ],
-        "weights": {
-            input_id: value["input_weight"] for input_id, value in allocation["inputs"].items()
-        },
-        "complete_eight_family": len(families) == 8,
+        "weights": input_weights,
+        "weights_audit": weights_audit,
+        "balance": balance,
+        "complete_eight_family": len({case["family"] for case in weighted}) == 8,
         "missing_inputs": missing,
         "excluded": excluded,
         "allow_missing": bool(allow_missing),
@@ -303,7 +390,10 @@ def build_plan(
         "blocks": blocks,
         "jobs": jobs,
         "expected_counts": {
+            "circuits": len({case["input_id"] for case in cases}),
+            "weighted_circuits": len(input_weights),
             "cases": len(cases),
+            "weighted_cases": len(weighted),
             "blocks": len(blocks),
             "jobs": len(jobs),
             "estimated_cpu_seconds": round(sum(job["estimated_seconds"] for job in jobs), 1),
@@ -346,5 +436,6 @@ __all__ = [
     "resolve_parameters",
     "block_shape",
     "build_blocks",
+    "balance_audit",
     "pack_jobs",
 ]

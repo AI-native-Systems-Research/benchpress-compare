@@ -1,6 +1,6 @@
 # Runtime-ratio timing mode: plan
 
-Prepared 2026-11-27. **Status: implemented** in `src/benchpress_timing/` (user guide: [docs/timing.md](../docs/timing.md)). Where the implementation differs from the original plan, §13 says so.
+Prepared 2026-11-27. **Status: implemented** in `src/benchpress_timing/` (user guide: [docs/timing.md](../docs/timing.md)). Where the implementation differs from the original plan, §13 says so. §14 describes the later move to the Full profile's circuits, which replaces the default circuit set, schedule and report of §5 and §6.
 
 ## 1. Goal
 
@@ -503,3 +503,91 @@ At the user's request, the default timing run has **no time gate**:
 remain as opt-in flags. The memory watchdog stays on. The run's wall time is
 therefore set by its slowest job, which is usually a `bwt_n21` block on the
 slowest host.
+
+## 14. Full-profile timing, slices and balance (2026-11-27)
+
+At the user's request the timing mode now times **the same circuits as the Full
+profile**, reports the ratio by slice with a chart like the comparison's
+`slice_change.svg`, keeps ABBA in small jobs, and guarantees a balanced design.
+Sections 1–13 describe the first version; this section describes what changed.
+Only `src/benchpress_timing/`, `data/timing_profiles.json`, `tests/timing/` and
+the docs were edited. Nothing under `src/benchpress_compare/` changed, so the
+coordinator hash and the harness wheel are the same as before.
+
+### 14.1 Design
+
+| Item | First version (§5) | Now |
+| --- | --- | --- |
+| Default profile | `evolve-hh-l2`: 44 circuits, heavy-hex, L2 | `full`: all 147 Full-profile circuits on `square`, `heavy-hex` and `fake_torino` at L2 and L3 (882 cases) |
+| Measurement unit | circuit (one case each) | **case** = circuit × target class × level; a circuit ratio is the geometric mean of its cases |
+| Replicates per seed | 4 if `t_ref < 10 s`, else 2 | 2 for every case: one B E E B and one E B B E block |
+| Blocks | about 480 | 5,292 (6 per case) |
+| Jobs | about 80 | about 1,030; packing rule unchanged (180 s target, long blocks alone) |
+| Weights | input weights of the `evolve` design | the Full profile's **case weights**, from `assign_case_weights` |
+| Structural duplicates | not present | timed, zero weight (5 circuits), as in the Full score's admission |
+| Reference times | the source run first | the checked-in table first (`reference_source: profile-table`), for all six target/level tables |
+| Worker memory | 4 GB for every job | 6 GB, and 24 GB for `Q/large/bwt_n37`; blocks with different budgets never share a job |
+| Controller | serial `bsub`; reads every job on each status update; 2 h wall limit | parallel `bsub` (`submit_workers`); progress cached per job; no wall limit of its own |
+
+The older profiles (`evolve-hh-l2`, `small-hh-l2`, `smoke`) still exist, and
+`smoke-full` exercises every target and level with three fast circuits.
+
+### 14.2 Balance
+
+| Property | Guarantee |
+| --- | --- |
+| Orders | `balance_audit` runs at freeze and rejects a plan in which any unit (case × seed) does not run both orders equally often. Replicate counts must be even. |
+| Effort | With 2 replicates per seed, every case has exactly 6 blocks, 3 per order. |
+| Weights | `audit_case_weights` checks the exact fractions: 1/8 per family, 1/3 per target class, 1/2 per level; within a circuit, its six cases weigh the same. |
+| Candidates | With `reference_source: profile-table` the blocks, cycles, orders and jobs are a function of the profile only. Two prepared roots of the same design freeze to the same schedule (checked: `results/full-block-pairs-simplified-memfix` and `results/full-block-pairs-1b808d1ff`). |
+| After the run | The report's Balance section gives valid blocks per order, units with both orders, cases with an even split, and the order effect: the within-case mean log ratio of B E E B blocks minus that of E B B E blocks. |
+
+The frozen `full` plan has 2,646 blocks of each order, in total and split
+evenly inside every level, target class, band and family.
+
+### 14.3 Statistics and report
+
+| Quantity | Definition |
+| --- | --- |
+| Case ratio | `R_c = exp(mean of l_k over the blocks of case c)` |
+| Headline | `R = exp(Σ_c w_c · ln R_c / Σ_c w_c)` over the weighted cases, `w_c` the Full case weights |
+| Slice | the same weighted mean restricted to the cases of one level, target class, width band or family |
+| Circuit | `exp(mean of ln R_c over the circuit's cases)` |
+| Intervals | one bootstrap (2,000 draws, fixed seed) resamples blocks within each case; the headline, every slice, every circuit and every case read their interval from the same draws |
+| CPU-model table | adds "within case": each block against the mean of its own case, which removes the effect of which circuits ran on which hosts |
+
+`reports/charts/slice_change.svg` (and `.png`) is the comparison report's
+"Change by slice" chart for transpile time: one panel for CPU time and one for
+wall time, the same sections, colors and reading rule, plus a 95% interval
+whisker on each bar. It is drawn with the comparison's public SVG primitives
+(`benchpress_compare.report.svg`), imported read-only. `cases.csv` has one row
+per case, and `timing_result.json` carries the ratio of every slice.
+
+The work-identity check (§4.2) now compares **N2 and D2**, the quantities the
+comparison scores, instead of the output hash. In the first full run, two
+compiles of `bv_n30` and `bv_n70` with the same seed gave different output
+circuits with identical N2/D2 on `square` and `heavy-hex`, in both arms; the
+hash rule rejected every block of those eight cases. Such blocks are now kept
+and counted (`varying_output` in the summary, and a section in `timing.md`).
+A change in N2 or D2 between repeats, or against the committed comparison,
+still rejects the block.
+
+### 14.4 Comparing two timing runs
+
+`python -m benchpress_timing compare --timing-root A --against B` reads two
+finished timing roots and writes `compare.md`, `compare.json`, `circuits.csv`
+and `charts/slice_compare.svg`. With a shared baseline build,
+`A against B = R_A / R_B` is the transpile time of A's evolve build relative to
+B's. It is computed over the cases measured in both runs, for the headline and
+every slice, with an interval from independent bootstraps of the two runs. The
+report also checks that the two designs match (cases, weights, baseline build,
+schedule) and repeats the comparison per CPU model.
+
+### 14.5 Cost
+
+| Item | Value |
+| --- | --- |
+| Timed work | about 100 CPU-hours |
+| Longest block | `bwt_n37` on heavy-hex or fake_torino at L3: about 50 min of timed compiles plus about 20 min of untimed circuit rebuilding and output checks |
+| Wall time | about 1–1.5 hours with the default 150 concurrent jobs; the longest blocks are submitted first and set the wall time |
+| Disk | about 0.3 GB per timing root (raw per-compile records) |
