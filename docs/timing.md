@@ -24,7 +24,7 @@ By default it times the same work the Full profile scores:
 | Blocks | 2 per seed, one in each order: 6 per case, 5,292 in total |
 | Jobs | About 1,000 one-CPU LSF jobs. Short blocks are packed into jobs of about 3 minutes; a block longer than that gets a job of its own |
 | Weights | The Full profile's weights. The 5 structural duplicates are timed but carry no weight, as in the Full score |
-| Wall time | About 1–1.5 hours on LSF, set by the slowest block (`bwt_n37` at L3) |
+| Wall time | About 1 hour on LSF, set by the slowest block (`bwt_n37` at L3). One block on an overloaded host can stretch a run past 2 hours. |
 
 ## How it measures
 
@@ -115,7 +115,7 @@ model), and `controller_wall_seconds`.
 | File | Content |
 | --- | --- |
 | `timing.md` | Headline (CPU and wall), the slice chart, the ratio by slice, balance, coverage, every circuit, CPU model, block order, failed blocks |
-| `charts/slice_change.svg`, `.png` | Runtime change for the whole benchmark and for each level, target class, width band and family, with 95% intervals |
+| `charts/slice_change.svg`, `.png` | Change in CPU time for the whole benchmark and for each level, target class, width band and family, with 95% intervals. Wall time is in the tables of `timing.md`, not in the chart. |
 | `timing_result.json` | `runtime_ratio`, `ci95`, `wall_ratio`, `total_time_ratio`, `state`, and the ratio of every slice |
 | `timing_summary.json` | Every number behind the report |
 | `cases.csv`, `blocks.csv`, `compiles.csv` | One row per case, per block, and per timed compile |

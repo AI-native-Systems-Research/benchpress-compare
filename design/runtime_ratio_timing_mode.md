@@ -557,9 +557,10 @@ evenly inside every level, target class, band and family.
 | CPU-model table | adds "within case": each block against the mean of its own case, which removes the effect of which circuits ran on which hosts |
 
 `reports/charts/slice_change.svg` (and `.png`) is the comparison report's
-"Change by slice" chart for transpile time: one panel for CPU time and one for
-wall time, the same sections, colors and reading rule, plus a 95% interval
-whisker on each bar. It is drawn with the comparison's public SVG primitives
+"Change by slice" chart for transpile time: one panel of CPU time, the headline
+metric, with the same sections, colors and reading rule, plus a 95% interval
+whisker on each bar. Wall time stays in the report's tables and is not drawn.
+It is drawn with the comparison's public SVG primitives
 (`benchpress_compare.report.svg`), imported read-only. `cases.csv` has one row
 per case, and `timing_result.json` carries the ratio of every slice.
 
@@ -589,5 +590,31 @@ schedule) and repeats the comparison per CPU model.
 | --- | --- |
 | Timed work | about 100 CPU-hours |
 | Longest block | `bwt_n37` on heavy-hex or fake_torino at L3: about 50 min of timed compiles plus about 20 min of untimed circuit rebuilding and output checks |
-| Wall time | about 1–1.5 hours with the default 150 concurrent jobs; the longest blocks are submitted first and set the wall time |
-| Disk | about 0.3 GB per timing root (raw per-compile records) |
+| Wall time | about 1 hour with the default 150 concurrent jobs; the longest blocks are submitted first and set the wall time. 99% of blocks finish within 50 minutes. |
+| Disk | about 0.2 GB per timing root (raw per-compile records) |
+
+### 14.6 First full runs (2026-11-27)
+
+Both runs use baseline `30577bfdd` (`qiskit-block-pairs-before`) and the same
+frozen schedule. A is `results/timing-full-block-pairs-simplified-memfix`, B is
+`results/timing-full-block-pairs-1b808d1ff`.
+
+| | A: evolve `7c6f1f571` | B: evolve `1b808d1ff` |
+| --- | ---: | ---: |
+| Runtime ratio (CPU) | 1.399 (95% CI 1.389–1.411) | 1.351 (1.343–1.361) |
+| Valid blocks | 5,288 / 5,292 | 5,292 / 5,292 |
+| Cases measured | 852 / 852 | 852 / 852 |
+| Order effect, B E E B ÷ E B B E | 0.995 (0.988–1.002) | 0.998 (0.995–1.002) |
+| Hosts | 79 | 62 |
+| Wall time | 2 h 34 min | 65 min |
+
+A against B is **1.036** (95% CI 1.025–1.046): the later commit transpiles 3.6%
+slower. Restricted to blocks on the Xeon 6258R hosts, which cover 83% of the
+weight in both runs, the result is the same 1.036.
+
+| Observation | Detail |
+| --- | --- |
+| Run A's wall time | One `bwt_n37` block landed on `cccxc550` at load 356 and took 154 min; every other block had finished 75 min earlier. |
+| Rejected blocks in A | 4 blocks whose evolve N2/D2 differed from the committed comparison (`ham_ham_JW24`, `ham_ham_JW-22` on fake_torino L2). B's source root has no committed results, so this cross-check does not apply there. |
+| Varying output | 48 blocks in each run: `bv_n30` and `bv_n70` on square and heavy-hex (see §14.3). |
+| Host-dependent compile time | The same baseline compile of `vqe_uccsd_n28` took 56 s on one host and 85 s on another, with the same output and the same Python hash seed. Block-to-block spread on large circuits is host load, not hash randomization. |

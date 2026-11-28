@@ -91,10 +91,11 @@ def test_reports_include_slices_balance_and_the_slice_chart(tmp_path):
     markup = svg_path.read_text()
     assert markup == slice_runtime(summary)  # deterministic, and nothing computed in the chart
     for needle in ("Runtime change by slice", "OPTIMIZATION LEVEL", "TARGET CLASS",
-                   "CIRCUIT FAMILY", "CPU · process CPU time", "Wall · elapsed time",
-                   "95% interval", "F3 · Boolean"):
+                   "CIRCUIT FAMILY", "Transpile time · process CPU time", "95% interval",
+                   "F3 · Boolean"):
         assert needle in markup, needle
     assert "WIDTH BAND" not in markup  # a single band repeats the overall row
+    assert "Wall" not in markup and "wall" not in markup  # the chart shows CPU time only
     # Slower families are drawn red, the faster one blue, each with its percent label.
     assert markup.count("#e34948") > markup.count("#2a78d6") > 0
     f3 = next(row for row in summary["slices"]["family"] if row["value"] == "F3")

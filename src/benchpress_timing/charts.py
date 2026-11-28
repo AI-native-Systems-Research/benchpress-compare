@@ -27,7 +27,8 @@ HEADER = 66
 BAR = 14
 ROW_H, HEADING_H, SECTION_GAP = 24, 26, 10
 LABEL_ROOM = 46  # space past the last tick for a bar's value label
-SUBTITLE = "Change in transpile time against baseline in percent; negative is better (faster)"
+SLICE_WIDTH = 720  # the one-panel slice chart
+SUBTITLE = "Change in transpile CPU time against baseline in percent; negative is better (faster)"
 DIMENSIONS = (
     ("level", "Optimization level", lambda value: f"Level {value}"),
     ("target_class", "Target class", str),
@@ -257,18 +258,15 @@ def _revision(summary: dict, arm: str) -> str:
 
 
 def slice_runtime(summary: dict) -> str | None:
-    """Percent change of transpile time (CPU and wall) for the benchmark and every slice."""
+    """Percent change of transpile CPU time for the benchmark and every slice.
+
+    Wall time is in the report's tables; the chart shows the headline metric only.
+    """
 
     def marks(row):
         if row is None:
-            return {
-                "cpu": mark(summary["headline"]["cpu"], summary["ci95"]["cpu"]),
-                "wall": mark(summary["headline"]["wall"], summary["ci95"]["wall"]),
-            }
-        return {
-            "cpu": mark(row["ratio_cpu"], row["ci95_cpu"]),
-            "wall": mark(row["ratio_wall"], row["ci95_wall"]),
-        }
+            return {"cpu": mark(summary["headline"]["cpu"], summary["ci95"]["cpu"])}
+        return {"cpu": mark(row["ratio_cpu"], row["ci95_cpu"])}
 
     counts = summary["counts"]
     subtitle = SUBTITLE
@@ -287,12 +285,13 @@ def slice_runtime(summary: dict) -> str | None:
     return paired_chart(
         title="Runtime change by slice",
         subtitle=subtitle,
-        description="Bars of the percent change in transpile CPU time and wall time against "
-        "baseline for the whole benchmark and for each optimization level, target class, "
-        "width band and family, with 95% intervals.",
+        description="Bars of the percent change in transpile CPU time against baseline for "
+        "the whole benchmark and for each optimization level, target class, width band and "
+        "family, with 95% intervals.",
         sections=slice_sections(summary, marks),
-        panels=[Panel("cpu", "CPU · process CPU time"), Panel("wall", "Wall · elapsed time")],
+        panels=[Panel("cpu", "Transpile time · process CPU time")],
         footnote=footnote,
+        width=SLICE_WIDTH,
     )
 
 

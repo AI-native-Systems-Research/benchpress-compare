@@ -143,5 +143,5 @@ a prepared run and runs both arms in the same LSF job, alternating
 baseline, evolve, evolve, baseline. By default it times every Full-profile
 circuit on all three targets at both levels, in about a thousand small jobs,
 and reports the ratio overall and by level, target, width band and family.
-A run takes about 1–1.5 hours; two runs can be compared slice by slice.
+A run takes about an hour; two runs can be compared slice by slice.
 See [Measure the transpile runtime ratio](docs/timing.md).
